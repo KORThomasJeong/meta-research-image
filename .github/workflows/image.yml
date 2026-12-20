@@ -1,0 +1,89 @@
+name: 워처 이미지
+
+# meta-research 서버가 내주는 Dockerfile·watcher.mjs·root.tar로 워처 이미지를 지어 ghcr.io에 올린다.
+# 판 = 세 파일 내용 해시 16자. 서버의 /i/version과 같을 때만 올린다(설치 한 줄이 그 판을 받는다).
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 서버 주소
+        default: https://research.signpostlab.com
+        required: true
+      version:
+        description: 올릴 판(비우면 서버의 /i/version)
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      URL: ${{ inputs.url }}
+      WANT: ${{ inputs.version }}
+    steps:
+      - name: 서버에서 파일 받기·판 확인
+        id: v
+        run: |
+          set -eu
+          mkdir ctx
+          cd ctx
+          for f in Dockerfile watcher.mjs root.tar version; do
+            curl -fsSL --retry 3 "${URL%/}/i/$f" -o "$f"
+          done
+          v=$(sha256sum Dockerfile watcher.mjs root.tar | cut -d' ' -f1 | sha256sum | cut -c1-16)
+          served=$(tr -d '\n' < version)
+          echo "계산한 판 $v, 서버 판 $served"
+          [ "$v" = "$served" ] || { echo "::error::서버 판과 내용이 맞지 않습니다(배포 중일 수 있습니다)"; exit 1; }
+          if [ -n "$WANT" ] && [ "$WANT" != "$v" ]; then
+            echo "::error::요청한 판($WANT)이 서버 판($v)과 다릅니다"; exit 1
+          fi
+          rm version
+          printf 'token\n' > .dockerignore
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/meta-research-watcher" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 이미 있으면 건너뛰기
+        id: have
+        run: |
+          if docker manifest inspect "${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}" >/dev/null 2>&1; then
+            echo "이미 올라가 있습니다"; echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+        if: steps.have.outputs.skip != '1'
+      - uses: docker/setup-buildx-action@v3
+        if: steps.have.outputs.skip != '1'
+
+      - uses: docker/build-push-action@v6
+        if: steps.have.outputs.skip != '1'
+        with:
+          context: ctx
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}
+            ${{ steps.v.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=meta-research 워처(Claude Code·리서치 지침 포함)
+
+      - name: 받아 보기(로그인 없이)
+        run: |
+          docker logout ghcr.io
+          docker pull -q "${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}" \
+            || echo "::warning::로그인 없이 받지 못했습니다. 패키지 설정에서 공개(Public)로 바꾸세요"
