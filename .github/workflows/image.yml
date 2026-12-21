@@ -2,7 +2,10 @@ name: 워처 이미지
 
 # meta-research 서버가 내주는 Dockerfile·watcher.mjs·root.tar로 워처 이미지를 지어 ghcr.io에 올린다.
 # 판 = 세 파일 내용 해시 16자. 서버의 /i/version과 같을 때만 올린다(설치 한 줄이 그 판을 받는다).
+# 10분마다도 돈다: 서버 판이 ghcr에 없으면(빌드 실패·배포 직후 어긋남) 다시 짓고, 있으면 바로 끝난다.
 on:
+  schedule:
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       url:
@@ -22,11 +25,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 10분마다 돌 때는 서버 판이 ghcr에 이미 있으면 여기서 끝낸다(파일 받기·빌드 없음). 손으로 부르면 늘 build로 간다
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      need: ${{ steps.c.outputs.need }}
+    steps:
+      - id: c
+        env:
+          URL: ${{ inputs.url || 'https://research.signpostlab.com' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ "$EVENT" != "schedule" ]; then echo "need=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          v=$(curl -fsSL --retry 3 "${URL%/}/i/version?t=$(date +%s)" | tr -d '\n')
+          repo="${GITHUB_REPOSITORY_OWNER,,}/meta-research-watcher"
+          tok=$(curl -fsSL "https://ghcr.io/token?scope=repository:$repo:pull" | sed -E 's/.*"token":"([^"]+)".*/\1/')
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $tok" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/$repo/manifests/$v")
+          echo "서버 판 $v, ghcr $code"
+          if [ "$code" = "404" ]; then echo "need=1" >> "$GITHUB_OUTPUT"; else echo "need=0" >> "$GITHUB_OUTPUT"; fi
+
   build:
+    needs: check
+    if: needs.check.outputs.need == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      URL: ${{ inputs.url }}
+      URL: ${{ inputs.url || 'https://research.signpostlab.com' }}
       WANT: ${{ inputs.version }}
     steps:
       - name: 서버에서 파일 받기·판 확인
@@ -35,13 +63,18 @@ jobs:
           set -eu
           mkdir ctx
           cd ctx
-          for f in Dockerfile watcher.mjs root.tar version; do
-            curl -fsSL --retry 3 "${URL%/}/i/$f" -o "$f"
+          # 배포 직후에는 일부 파일이 잠깐 옛 판으로 받힐 수 있다 → 30초 간격으로 6번까지 다시 받는다
+          for try in 1 2 3 4 5 6; do
+            for f in Dockerfile watcher.mjs root.tar version; do
+              curl -fsSL --retry 3 -H 'cache-control: no-cache' "${URL%/}/i/$f?t=$(date +%s)" -o "$f"
+            done
+            v=$(sha256sum Dockerfile watcher.mjs root.tar | cut -d' ' -f1 | sha256sum | cut -c1-16)
+            served=$(tr -d '\n' < version)
+            echo "계산한 판 $v, 서버 판 $served ($try번째)"
+            [ "$v" = "$served" ] && break
+            [ "$try" = 6 ] && { echo "::error::서버 판과 내용이 맞지 않습니다(배포 중일 수 있습니다)"; exit 1; }
+            sleep 30
           done
-          v=$(sha256sum Dockerfile watcher.mjs root.tar | cut -d' ' -f1 | sha256sum | cut -c1-16)
-          served=$(tr -d '\n' < version)
-          echo "계산한 판 $v, 서버 판 $served"
-          [ "$v" = "$served" ] || { echo "::error::서버 판과 내용이 맞지 않습니다(배포 중일 수 있습니다)"; exit 1; }
           if [ -n "$WANT" ] && [ "$WANT" != "$v" ]; then
             echo "::error::요청한 판($WANT)이 서버 판($v)과 다릅니다"; exit 1
           fi
